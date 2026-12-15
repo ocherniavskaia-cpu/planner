@@ -755,7 +755,10 @@ async function gh(path,opt){
 function gPayload(){ return JSON.stringify({planner:'diskill',v:1,updated:gUpd,work:states.work,personal:states.personal}); }
 function gSetUpd(t){ gUpd=t; try{localStorage.setItem(GU,String(t));}catch(e){} }
 async function gistRead(){
-  const g=await gh('/gists/'+gId); const f=g.files&&g.files[GF]; if(!f) return null;
+  const g=await gh('/gists/'+gId);
+  const ef=g.files&&g.files['events.json'];
+  if(ef){ try{ let et=ef.content; if(ef.truncated) et=await (await fetch(ef.raw_url,{cache:'no-store'})).text(); if(gSetEvents(JSON.parse(et))) setTimeout(render,0); }catch(e){} }
+  const f=g.files&&g.files[GF]; if(!f) return null;
   let txt=f.content; if(f.truncated) txt=await (await fetch(f.raw_url,{cache:'no-store'})).text();
   return JSON.parse(txt);
 }
@@ -785,6 +788,22 @@ async function gistPush(){
   }
   gBusy=false;
   if(gAgain){ gAgain=false; gistPush(); }
+}
+let gEvLoaded=false, gEvSig='';
+function gSetEvents(d){
+  if(!d||typeof d!=='object') return false;
+  const sig=JSON.stringify([d.work,d.personal]); if(sig===gEvSig&&gEvLoaded) return false;
+  const ev={};
+  for(const md of ['work','personal']) (Array.isArray(d[md])?d[md]:[]).forEach(e=>{
+    if(!e||typeof e!=='object') return;
+    let day, s=0, f=0;
+    if(e.allDay){ day=String(e.s||''); if(!/^\d{4}-\d{2}-\d{2}$/.test(day)) return; }
+    else { const sd=new Date(e.s), fd=new Date(e.e||e.s); if(isNaN(sd)) return; day=ymd(sd); s=sd.getTime(); f=isNaN(fd)?s:fd.getTime(); }
+    const key=md+'|'+ymd(mondayOf(parse(day))); const w=ev[key]=ev[key]||{};
+    (w[day]=w[day]||[]).push({t:String(e.t||'Без названия'),s,f,allDay:!!e.allDay});
+  });
+  Object.values(ev).forEach(w=>Object.values(w).forEach(a=>a.sort((x,y)=>(y.allDay-x.allDay)||(x.s-y.s))));
+  gcal.ev=ev; gcal.err=null; gEvLoaded=true; gEvSig=sig; return true;
 }
 function gistSchedule(){ gDirty=true; gSetUpd(Date.now()); clearTimeout(gTimer); gTimer=setTimeout(gistPush,1200); }
 async function gistPull(){
@@ -2098,6 +2117,7 @@ function addEv(out,e,seen){
   }
 }
 async function loadWeek(mon,force){
+  if(gTok) return; // на сайте встречи приходят из Gist (events.json)
   const md=mode, key=md+'|'+ymd(mon);
   if(gcal.busy[key]) return;
   if(!force&&gcal.at[key]&&Date.now()-gcal.at[key]<10*60000) return;
@@ -2124,11 +2144,11 @@ async function loadWeek(mon,force){
 }
 function evsOn(d){ const w=gcal.ev[mode+'|'+ymd(mondayOf(parse(d)))]; return (w&&w[d])||[]; }
 function meetHTML(){
-  if(gcal.err==='no_mcp') return '';
+  if(gTok){ if(!gEvLoaded) return ''; } else if(gcal.err==='no_mcp') return '';
   const key=mode+'|'+ymd(mondayOf(NOW()));
   let body;
   if(gcal.err) body='<button type="button" class="meet-empty" data-gretry>'+esc(gcalErrText(gcal.err))+'</button>';
-  else if(!gcal.ev[key]) body='<div class="meet-empty">Загружаю встречи…</div>';
+  else if(!gcal.ev[key]&&!gEvLoaded) body='<div class="meet-empty">Загружаю встречи…</div>';
   else {
     const list=evsOn(todayStr()), now=Date.now(); let nextDone=false;
     body=list.length?list.map(e=>{
@@ -2141,7 +2161,7 @@ function meetHTML(){
       return '<div class="'+cls+'"><b>'+(e.allDay?'весь день':fmtT(e.s)+'–'+fmtT(e.f))+note+'</b><span>'+esc(e.t)+'</span></div>';
     }).join(''):'<div class="meet-empty">Сегодня встреч нет</div>';
   }
-  return '<div class="meet"><div class="meet-h">Встречи<button type="button" data-cals>Календари</button></div>'+body+'</div>';
+  return '<div class="meet"><div class="meet-h">Встречи'+(gTok?'':'<button type="button" data-cals>Календари</button>')+'</div>'+body+'</div>';
 }
 function dayMeetHTML(d){
   const l=evsOn(d); if(!l.length) return '';
