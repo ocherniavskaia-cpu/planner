@@ -769,26 +769,92 @@ async function gistFind(){
   }
   return null;
 }
-function gAdopt(d){
-  for(const k of ['work','personal']) if(d[k]){ states[k]=normalize(d[k],k); try{localStorage.setItem(MODES[k].ls,JSON.stringify(states[k]));}catch(e){} }
-  gSetUpd(d.updated||Date.now());
-  state=states[mode]; render(); updatePreview();
+/* Последняя версия, о которой договорились с GitHub («база»): по ней видно,
+   что поменялось здесь, а что на другом устройстве, и правки сливаются, а не затирают друг друга. */
+const GB='planner-gh-base';
+let gReady=false;
+function gLoadBase(){ try{ const r=localStorage.getItem(GB); return r?JSON.parse(r):null; }catch(e){ return null; } }
+function gSaveBase(d){ try{ localStorage.setItem(GB,JSON.stringify({work:d.work,personal:d.personal})); }catch(e){} }
+function gApply(d){
+  for(const k of ['work','personal']) if(d[k]){ states[k]=normalize(JSON.parse(JSON.stringify(d[k])),k); try{localStorage.setItem(MODES[k].ls,JSON.stringify(states[k]));}catch(e){} }
+  state=states[mode];
 }
-async function gistPush(){
+function gAdopt(d){
+  gApply(d); gSaveBase(d); gSetUpd(d.updated||Date.now());
+  render(); updatePreview();
+}
+const gSame=(x,y)=>JSON.stringify(x)===JSON.stringify(y);
+function gMergeList(b,l,r,isTask){
+  const B=new Map((b||[]).map(x=>[x.id,x])), L=new Map((l||[]).map(x=>[x.id,x])), R=new Map((r||[]).map(x=>[x.id,x]));
+  const out=[];
+  for(const id of new Set([...L.keys(),...R.keys()])){
+    const bx=B.get(id), lx=L.get(id), rx=R.get(id);
+    if(lx&&rx){
+      if(!bx||gSame(lx,rx)){ out.push(lx); continue; }
+      const lc=!gSame(lx,bx), rc=!gSame(rx,bx);
+      if(!lc){ out.push(rx); continue; }
+      if(!rc){ out.push(lx); continue; }
+      // поменяли с обеих сторон: если там задачу отметили сделанной, а здесь отметку не трогали — берём ту версию целиком
+      if(isTask&&rx.done&&!bx.done&&gSame(lx.done,bx.done)){ out.push(rx); continue; }
+      if(isTask&&lx.done&&!bx.done&&gSame(rx.done,bx.done)){ out.push(lx); continue; }
+      const m={}; for(const k of new Set([...Object.keys(lx),...Object.keys(rx)])) m[k]=gSame(lx[k],bx[k])?rx[k]:lx[k];
+      out.push(m);
+    } else if(lx){
+      if(bx&&gSame(lx,bx)) continue;      // удалили на другом устройстве, здесь не меняли
+      out.push(lx);                        // новое или изменённое здесь
+    } else {
+      if(bx&&gSame(rx,bx)) continue;      // удалили здесь
+      out.push(rx);                        // новое там (или там изменили то, что здесь удалили)
+    }
+  }
+  return out;
+}
+function gMergeState(b,l,r){
+  if(!r) return l; if(!l) return r;
+  const m=Object.assign({},r,l);
+  m.tasks=gMergeList(b&&b.tasks,l.tasks,r.tasks,true);
+  m.series=gMergeList(b&&b.series,l.series,r.series,false);
+  m.groups=gMergeList(b&&b.groups,l.groups,r.groups,false);
+  // один и тот же повтор могли создать на двух устройствах — оставляем один экземпляр (сделанный, если есть)
+  const seen=new Map(), drop=new Set();
+  m.tasks.forEach(t=>{ if(!t.seriesId||!t.orig) return; const k=t.seriesId+'|'+t.orig; const o=seen.get(k);
+    if(!o){ seen.set(k,t); return; } if(t.done&&!o.done){ drop.add(o.id); seen.set(k,t); } else drop.add(t.id); });
+  if(drop.size) m.tasks=m.tasks.filter(t=>!drop.has(t.id));
+  return m;
+}
+async function gistSync(){
   gTimer=null; if(!gTok||!gId) return;
   if(gBusy){ gAgain=true; return; }
-  gBusy=true; setStatus('Сохраняю…');
+  gBusy=true; let wasDirty=false;
   try{
-    await gh('/gists/'+gId,{method:'PATCH',body:JSON.stringify({files:{[GF]:{content:gPayload()}}})});
-    if(!gAgain&&!gTimer) gDirty=false;
-    setStatus('Синхронизировано ✓');
+    const remote=await gistRead();
+    const base=gLoadBase();
+    if(gDirty&&remote&&!base&&(remote.updated||0)>gUpd){
+      // первый запуск новой версии: своей базы ещё нет — доверяем более свежей копии в GitHub
+      gDirty=false; gAdopt(remote);
+    } else if(gDirty){
+      wasDirty=true; gDirty=false; setStatus('Сохраняю…');
+      const merged={work:gMergeState(base&&base.work,states.work,remote&&remote.work),personal:gMergeState(base&&base.personal,states.personal,remote&&remote.personal)};
+      const changedHere=!gSame(merged.work,states.work)||!gSame(merged.personal,states.personal);
+      gApply(merged);
+      const upd=Date.now(); gSetUpd(upd);
+      await gh('/gists/'+gId,{method:'PATCH',body:JSON.stringify({files:{[GF]:{content:JSON.stringify({planner:'diskill',v:2,updated:upd,work:states.work,personal:states.personal})}}})});
+      gSaveBase(merged); wasDirty=false;
+      if(changedHere){ render(); updatePreview(); }
+    } else if(remote&&((remote.updated||0)>gUpd||!base)){
+      gAdopt(remote);
+    }
+    gReady=true; setStatus('Синхронизировано ✓');
   }catch(e){
+    if(wasDirty) gDirty=true;
     if(e.code==='auth') lockScreen('Токен больше не подходит — вставь новый. Задачи в этом браузере сохранены.');
-    else setStatus('Нет связи — сохранено в браузере, отправлю позже');
+    else if(e.code==='notfound'){ gId=null; try{localStorage.removeItem(GI);}catch(_){} connectGist().catch(()=>setStatus('Нет связи с GitHub')); }
+    else setStatus(gDirty?'Нет связи — сохранено в браузере, отправлю позже':'Нет связи — показываю сохранённое в браузере');
   }
   gBusy=false;
-  if(gAgain){ gAgain=false; gistPush(); }
+  if(gAgain||(gDirty&&!gTimer)){ gAgain=false; gistSync(); }
 }
+const gistPush=gistSync;
 let gEvLoaded=false, gEvSig='';
 function gSetEvents(d){
   if(!d||typeof d!=='object') return false;
@@ -805,23 +871,56 @@ function gSetEvents(d){
   Object.values(ev).forEach(w=>Object.values(w).forEach(a=>a.sort((x,y)=>(y.allDay-x.allDay)||(x.s-y.s))));
   gcal.ev=ev; gcal.err=null; gEvLoaded=true; gEvSig=sig; return true;
 }
-function gistSchedule(){ gDirty=true; gSetUpd(Date.now()); clearTimeout(gTimer); gTimer=setTimeout(gistPush,1200); }
-async function gistPull(){
-  if(!gTok||!gId||gBusy) return;
-  if(gDirty){ if(!gTimer) gistPush(); return; }
-  try{ const d=await gistRead(); if(d&&(d.updated||0)>gUpd&&!gDirty) gAdopt(d); setStatus('Синхронизировано ✓'); }
-  catch(e){
-    if(e.code==='auth') lockScreen('Токен больше не подходит — вставь новый. Задачи в этом браузере сохранены.');
-    else if(e.code==='notfound'){ gId=null; try{localStorage.removeItem(GI);}catch(_){} connectGist().catch(()=>setStatus('Нет связи с GitHub')); }
-    else setStatus('Нет связи — показываю сохранённое в браузере');
+function gistSchedule(){ gDirty=true; clearTimeout(gTimer); gTimer=setTimeout(gistSync,1200); }
+async function restoreDone(btn){
+  if(btn.disabled) return; btn.disabled=true;
+  const since=parse(todayStr()).getTime()-2*86400000;
+  try{
+    const commits=[];
+    for(let p=1;p<=10;p++){
+      const list=await gh('/gists/'+gId+'/commits?per_page=100&page='+p); if(!Array.isArray(list)||!list.length) break;
+      commits.push(...list); const last=list[list.length-1];
+      if(list.length<100||new Date(last.committed_at).getTime()<since) break;
+    }
+    const recent=commits.filter(c=>new Date(c.committed_at).getTime()>=since-3600000);
+    const found=new Map();
+    for(let i=0;i<recent.length;i++){
+      btn.textContent='Смотрю историю: '+(i+1)+' из '+recent.length;
+      let d=null;
+      try{
+        const g=await gh('/gists/'+gId+'/'+recent[i].version); const f=g.files&&g.files[GF]; if(!f) continue;
+        let txt=f.content; if(f.truncated) txt=await (await fetch(f.raw_url,{cache:'no-store'})).text();
+        d=JSON.parse(txt);
+      }catch(e){ if(e&&e.code==='auth') throw e; continue; }
+      for(const k of ['work','personal']) ((d[k]&&d[k].tasks)||[]).forEach(t=>{
+        if(!t.done||!(t.doneAt>=since)) return;
+        const a=found.get(k+'|'+t.id); if(!a||t.doneAt<a) found.set(k+'|'+t.id,t.doneAt);
+        if(t.seriesId&&t.orig) found.set(k+'|s|'+t.seriesId+'|'+t.orig,t.doneAt);
+      });
+    }
+    states[mode]=state; let n=0;
+    for(const k of ['work','personal']) states[k].tasks.forEach(t=>{
+      if(t.done) return;
+      const at=found.get(k+'|'+t.id)||(t.seriesId&&t.orig&&found.get(k+'|s|'+t.seriesId+'|'+t.orig));
+      if(at){ t.done=true; t.doneAt=at; n++; }
+    });
+    for(const k of ['work','personal']) try{localStorage.setItem(MODES[k].ls,JSON.stringify(states[k]));}catch(e){}
+    state=states[mode];
+    if(n) gistSchedule();
+    closeModal(); render();
+    toast(n?'Вернула отметок «сделано»: '+n:'Пропавших отметок не нашла — всё на месте');
+  }catch(e){
+    btn.disabled=false; btn.textContent='Вернуть «сделано» за последние дни из истории';
+    toast(e&&e.code==='auth'?'Токен не подходит':'Не получилось прочитать историю — попробуй ещё раз');
   }
 }
+function gistPull(){ if(gTok&&gId&&!gBusy&&!gTimer) gistSync(); }
 async function connectGist(){
   const id=await gistFind();
-  if(id){ gId=id; const d=await gistRead(); if(d) gAdopt(d); }
-  else { gSetUpd(Date.now()); const g=await gh('/gists',{method:'POST',body:JSON.stringify({description:GDESC,public:false,files:{[GF]:{content:gPayload()}}})}); gId=g.id; }
+  if(id){ gId=id; const d=await gistRead(); if(d) gAdopt(d); gDirty=false; }
+  else { gSetUpd(Date.now()); const g=await gh('/gists',{method:'POST',body:JSON.stringify({description:GDESC,public:false,files:{[GF]:{content:gPayload()}}})}); gId=g.id; gSaveBase(states); gDirty=false; }
   try{ localStorage.setItem(GK,gTok); localStorage.setItem(GI,gId); }catch(e){}
-  setStatus('Синхронизировано ✓');
+  gReady=true; setStatus('Синхронизировано ✓');
 }
 function lockScreen(msg){
   document.body.classList.add('locked');
@@ -834,10 +933,10 @@ $('lockForm').addEventListener('submit',async e=>{
   const b=$('lockGo'); b.disabled=true; b.textContent='Проверяю…'; $('lockMsg').textContent='';
   const prevTok=gTok; gTok=v;
   try{
-    if(gId){ try{ const d=await gistRead(); if(d&&(d.updated||0)>gUpd) gAdopt(d); try{localStorage.setItem(GK,gTok);}catch(_){} } catch(err){ if(err.code==='notfound'){ gId=null; await connectGist(); } else throw err; } }
+    if(gId){ try{ await gistRead(); try{localStorage.setItem(GK,gTok);}catch(_){} } catch(err){ if(err.code==='notfound'){ gId=null; await connectGist(); } else throw err; } }
     else await connectGist();
     $('lockTok').value=''; document.body.classList.remove('locked'); render(); toast('Готово — задачи синхронизируются');
-    if(gDirty) gistPush();
+    if(gId) gistSync();
   }catch(err){
     gTok=prevTok;
     $('lockMsg').textContent=err&&err.code==='auth'?'GitHub не принял токен. Проверь, что он скопирован целиком и у него есть доступ «gist».':'Не получилось связаться с GitHub. Проверь интернет и попробуй ещё раз.';
@@ -845,7 +944,7 @@ $('lockForm').addEventListener('submit',async e=>{
   b.disabled=false; b.textContent='Войти';
 });
 function gistLogout(){
-  try{ [GK,GI,GU,MODES.work.ls,MODES.personal.ls].forEach(k=>localStorage.removeItem(k)); }catch(e){}
+  try{ [GK,GI,GU,GB,MODES.work.ls,MODES.personal.ls].forEach(k=>localStorage.removeItem(k)); }catch(e){}
   location.reload();
 }
 function initGist(){
@@ -853,7 +952,7 @@ function initGist(){
   $('logoutBtn').hidden=false;
   if(!gTok){ lockScreen(); return; }
   if(!gId){ setStatus('Подключаюсь к GitHub…'); connectGist().catch(e=>{ if(e.code==='auth') lockScreen('Токен больше не подходит — вставь новый.'); else setStatus('Нет связи с GitHub — сохранено в браузере'); }); }
-  else { setStatus('Загружаю…'); gistPull(); }
+  else { setStatus('Загружаю…'); gistSync(); }
   document.addEventListener('visibilitychange',()=>{ if(!document.hidden) gistPull(); });
   setInterval(()=>{ if(!document.hidden) gistPull(); },60000);
 }
@@ -1668,9 +1767,13 @@ function openMove(){
       '<textarea id="mvIn" class="mv-ta" placeholder="Вставь сюда скопированный текст"></textarea>'+
       '<button class="btn mv-btn" id="mvLoad">Загрузить задачи</button>'+
       '<div class="hint">Текущие задачи в этом планере заменятся загруженными.</div></div>'+
+    (gTok&&gId?'<div class="field"><label>3 · Вернуть пропавшие отметки</label>'+
+      '<button class="btn mv-btn" id="mvRestore">Вернуть «сделано» за последние дни из истории</button>'+
+      '<div class="hint">Найду в истории GitHub задачи, которые ты отмечала сделанными за последние 3 дня, и отмечу их снова. Остальное не тронется.</div></div>':'')+
     '<div class="foot"><button class="btn" id="mvClose" style="margin-left:auto">Закрыть</button></div>';
   $('overlay').classList.add('open');
   $('mvClose').onclick=closeModal;
+  if($('mvRestore')) $('mvRestore').onclick=()=>restoreDone($('mvRestore'));
   $('mvCopy').onclick=async()=>{
     const data=JSON.stringify({planner:'diskill',v:1,exportedAt:new Date().toISOString(),work:states.work,personal:states.personal});
     const out=$('mvOut'); out.value=data;
